@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DATA_DIR="pokemon_data"
+OUT_CSV="pokemon_report.csv"
+SUMMARY="pokemon_summary.txt"
+
+# Require jq
+if ! command -v jq >/dev/null 2>&1; then
+  echo "ERROR: jq is required but not installed." >&2
+  exit 1
+fi
+
+# Ensure data directory exists and contains JSON files
+shopt -s nullglob
+json_files=("$DATA_DIR"/*.json)
+if [ ${#json_files[@]} -eq 0 ]; then
+  echo "ERROR: No JSON files found in '$DATA_DIR'." >&2
+  exit 1
+fi
+
+# Write CSV header
+printf '%s\n' "name,height_m,weight_kg" > "$OUT_CSV"
+
+# Extract fields into CSV (height: dm -> m ; weight: hg -> kg)
+for f in "${json_files[@]}"; do
+  # Use jq to produce TSV then convert tabs to commas.
+  # .height is in decimetres (dm) -> convert to metres by dividing by 10
+  # .weight is in hectograms (hg) -> convert to kilograms by dividing by 10
+  jq -r '[.name, (.height / 10), (.weight / 10)] | @tsv' "$f" \
+    | sed 's/\t/,/g' \
+    >> "$OUT_CSV"
+done
+
+# Calculate averages using awk (skip header)
+# awk fields: $1=name, $2=height_m, $3=weight_kg
+awk -F, '
+BEGIN { sumh=0; sumw=0; n=0; }
+NR>1 {
+  # ensure numeric conversion (in case of empty/malformed values)
+  h = ($2 == "" ? 0 : $2) + 0;
+  w = ($3 == "" ? 0 : $3) + 0;
+  sumh += h;
+  sumw += w;
+  n++;
+}
+END {
+  if (n == 0) {
+    printf("No data rows found in %s\n", FILENAME) > "/dev/stderr";
+    exit 1;
+  }
+  avg_h = sumh / n;
+  avg_w = sumw / n;
+  # Print nicely formatted summary to file
+  printf("Pokémon count: %d\nAverage height: %.2f m\nAverage weight: %.2f kg\n", n, avg_h, avg_w) > "'"$SUMMARY"'";
+  # Also print to stdout
+  printf("Pokémon count: %d\nAverage height: %.2f m\nAverage weight: %.2f kg\n", n, avg_h, avg_w);
+}
+' "$OUT_CSV"
+
+echo
+echo "CSV report written to: $OUT_CSV"
+echo "Summary written to: $SUMMARY"

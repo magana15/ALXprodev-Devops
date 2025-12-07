@@ -1,0 +1,3 @@
+Pokémon count: 5
+Average height: 1.08 m
+Average weight: 29.48 kg

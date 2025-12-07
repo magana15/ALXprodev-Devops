@@ -1,0 +1,40 @@
+#!/bin/bash
+
+set -e
+set -u
+
+API_URL="https://pokeapi.co/api/v2/pokemon/pikachu"
+OUT_FILE="data.json"
+ERR_FILE="errors.txt"
+
+
+TMP_FILE="$(mktemp --suffix=.json 2>/dev/null || mktemp)"
+cleanup() { rm -f "$TMP_FILE";}
+trap cleanup EXIT
+
+
+
+http_status="$(curl -sS -w "%{http_code}" -o "$TMP_FILE" "$API_URL")" || {
+	echo "$(date -u +"%Y-%m-%dT%H:%M:%SZ") - curl failed (exit) when requesting $API_URL" >> "$ERR_FILE"
+  exit 1
+}
+
+
+if [ "$http_status" -eq 200 ]; then
+	mv "$TMP_FILE" "$OUT_FILE"
+	echo "Saved Pokémon data to $OUT_FILE (HTTP $http_status)."
+else
+
+ timestamp="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+  {
+    echo "-----"
+    echo "$timestamp - Request to $API_URL returned HTTP $http_status"
+    echo "Response body (truncated):"
+    # show up to 2000 chars of the body to the log
+    head -c 2000 "$TMP_FILE"
+    echo
+    echo "-----"
+  } >> "$ERR_FILE"
+  echo "Request failed ( HTTP $http_status ). Details appended to $ERR_FILE"
+  exit 1
+fi

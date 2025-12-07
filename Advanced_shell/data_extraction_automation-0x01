@@ -1,0 +1,49 @@
+#!/bin/bash
+
+set -euo pipefail
+
+DATA_FILE="data.json"
+
+if [ ! -f "$DATA_FILE" ]; then
+  echo "ERROR: $DATA_FILE not found" >&2
+  exit 1
+fi
+
+# Extract needed fields as a TSV:
+# - name
+# - height (decimetres)
+# - weight (hectograms)
+# - comma-joined list of types (first one will be used)
+jq -r '[.name, .height, .weight, (.types | map(.type.name) | join(","))] | @tsv' "$DATA_FILE" | awk -F '\t' '{
+      name = $1;
+      height_dm = ($2 == "" ? 0 : $2) + 0;    # decimetres (int)
+      weight_hg = ($3 == "" ? 0 : $3) + 0;    # hectograms (int)
+      types_csv = $4;
+
+      # pick first type (if types list exists)
+      split(types_csv, tarr, ",");
+      ptype = (length(tarr[1]) ? tarr[1] : "unknown");
+
+      # conversions:
+      # height: decimetres -> metres (divide by 10)
+      height_m = height_dm / 10;
+      # weight: hectograms -> kilograms (divide by 10)
+      weight_kg = weight_hg / 10;
+
+      # format numbers:
+      # - height: show one decimal place (0.4)
+      # - weight: if integer show without decimal (6), else one decimal (6.5)
+      height_fmt = sprintf("%.1f", height_m);
+      if (weight_kg == int(weight_kg)) {
+        weight_fmt = int(weight_kg);
+      } else {
+        weight_fmt = sprintf("%.1f", weight_kg);
+      }
+
+      # Capitalize first letter of name and type
+      name = (length(name) ? toupper(substr(name,1,1)) substr(name,2) : name);
+      ptype = (length(ptype) ? toupper(substr(ptype,1,1)) substr(ptype,2) : ptype);
+
+      # Print sentence
+      printf("%s is of type %s, weighs %skg, and is %sm tall.\n", name, ptype, weight_fmt, height_fmt);
+  }'

@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+# fetch_parallel.sh - fetch several Pokémon in parallel, wait for all to finish, and report results.
+# Usage: ./fetch_parallel.sh
+set -euo pipefail
+
+# Config
+POKEMONS=(Bulbasaur Ivysaur Venusaur Charmander Charmeleon)
+API_BASE="https://pokeapi.co/api/v2/pokemon"
+OUT_DIR="pokemon_data"
+ERR_FILE="errors.txt"
+
+MAX_JOBS=4          # concurrency limit (set <= number of CPUs you want to use)
+MAX_RETRIES=3       # attempts per Pokémon
+INITIAL_BACKOFF=1   # seconds for exponential backoff (1,2,4...)
+
+mkdir -p "$OUT_DIR"
+
+# Global arrays to track PIDs and names
+PIDS=()
+PNAMES=()
+
+# Ensure we kill background children if the script is terminated
+cleanup_on_exit() {
+  echo "Script exiting: killing background jobs..."
+  for pid in "${PIDS[@]:-}"; do
+    if kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true
+    fi
+  done
+}
+trap cleanup_on_exit EXIT
+
+log_error() {
+  local msg="$1"
+  echo "$(date -u +"%Y-%m-%dT%H:%M:%SZ") - $msg" >> "$ERR_FILE"
+}
+
+# Worker function: fetch a single pokemon name (lowercase-normaized) - runs in background
+fetch_worker() {
+  local p_original="$1"
+  local name_lc
+  name_lc="$(printf "%s" "$p_original" | tr '[:upper:]' '[:lower:]' | tr -s ' ' '-')"
+  local api_url="${API_BASE}/${name_lc}"
+  local out_file="${OUT_DIR}/${name_lc}.json"
+
+  local attempt=1
+  local backoff="$INITIAL_BACKOFF"
+
+  while [ "$attempt" -le "$MAX_RETRIES" ]; do
+    TMP_FILE="$(mktemp --suffix=.json 2>/dev/null || mktemp)"
+    # Ensure this tmp file gets removed if this function exits unexpectedly
+    # Note: this trap is local to this subshell / background process
+    trap 'rm -f "$TMP_FILE"' EXIT
+
+    # perform request: response body -> TMP_FILE, status code -> stdout
+    curl_exit=0
+    http_status="$(curl -sS -w "%{http_code}" -o "$TMP_FILE" "$api_url")" || curl_exit=$?
+
+    if [ "$curl_exit" -ne 0 ]; then
+      # network-ish error
+      log_error "Network error (curl exit $curl_exit) for $api_url (attempt $attempt)"
+      rm -f "$TMP_FILE"
+      trap - EXIT
+      if [ "$attempt" -lt "$MAX_RETRIES" ]; then
+        sleep "$backoff"
+        attempt=$((attempt + 1))
+        backoff=$((backoff * 2))
+        continue
+      else
+        echo "$p_original: failed (network) after $attempt attempts"
+        return 2
+      fi
+    fi
+
+    if [ "$http_status" -eq 200 ]; then
+      mv "$TMP_FILE" "$out_file"
+      chmod 0644 "$out_file" || true
+      trap - EXIT
+      echo "$p_original: saved -> $out_file"
+      return 0
+    elif [ "$http_status" -eq 429 ] || [ "$http_status" -ge 500 ]; then
+      # transient server error: retry
+      log_error "Transient HTTP $http_status for $api_url (attempt $attempt)"
+      rm -f "$TMP_FILE"
+      trap - EXIT
+      if [ "$attempt" -lt "$MAX_RETRIES" ]; then
+        # try to honor Retry-After header if set (best-effort)
+        retry_after="$(curl -sI "$api_url" | awk '/[Rr]etry-[Aa]fter:/ {print $2; exit}' | tr -d $'\r')"
+        if [ -n "$retry_after" ] && printf '%s' "$retry_after" | grep -qE '^[0-9]+$'; then
+          sleep_time="$retry_after"
+        else
+          sleep_time="$backoff"
+        fi
+        sleep "$sleep_time"
+        attempt=$((attempt + 1))
+        backoff=$((backoff * 2))
+        continue
+      else
+        echo "$p_original: failed (HTTP $http_status) after $attempt attempts"
+        return 3
+      fi
+    else
+      # permanent client error (404 etc). log body for debugging and return non-zero
+      timestamp="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+      {
+        echo "-----"
+        echo "$timestamp - Request to $api_url returned HTTP $http_status"
+        echo "Response body (truncated):"
+        head -c 2000 "$TMP_FILE"
+        echo
+        echo "-----"
+      } >> "$ERR_FILE"
+      rm -f "$TMP_FILE"
+      trap - EXIT
+      echo "$p_original: permanent error HTTP $http_status (logged)"
+      return 4
+    fi
+  done
+
+  # fallback failure
+  echo "$p_original: unknown failure"
+  return 5
+}
+
+# Start jobs while enforcing concurrency
+for p in "${POKEMONS[@]}"; do
+  # Wait if we've hit the concurrency limit
+  while :; do
+    # count running children from PIDS (remove finished PIDs)
+    new_pids=()
+    for i in "${!PIDS[@]}"; do
+      pid=${PIDS[i]}
+      if kill -0 "$pid" 2>/dev/null; then
+        new_pids+=("$pid")
+      else
+        # finished - leave it out
+        :
+      fi
+    done
+    PIDS=("${new_pids[@]}")  # compact
+    if [ "${#PIDS[@]}" -lt "$MAX_JOBS" ]; then
+      break
+    fi
+    # sleep a short time and re-check
+    sleep 0.2
+  done
+
+  # start a background job
+  fetch_worker "$p" &
+  pid=$!
+  PIDS+=("$pid")
+  PNAMES+=("$p")
+  echo "Started $p as PID $pid"
+done
+
+# Now wait for all PIDs to finish and capture exit statuses
+declare -A RESULT_CODES  # map name->exitcode
+for i in "${!PIDS[@]}"; do
+  pid="${PIDS[i]}"
+  name="${PNAMES[i]}"
+  if wait "$pid"; then
+    rc=0
+  else
+    rc=$?
+  fi
+  RESULT_CODES["$name"]=$rc
+  echo "Job $name (PID $pid) exited with code $rc"
+done
+
+# Summary
+echo
+echo "===== Summary ====="
+success_count=0
+fail_count=0
+for name in "${PNAMES[@]}"; do
+  rc=${RESULT_CODES["$name"]:-127}
+  if [ "$rc" -eq 0 ]; then
+    echo "SUCCESS: $name"
+    success_count=$((success_count+1))
+  else
+    echo "FAILED:  $name (code $rc)"
+    fail_count=$((fail_count+1))
+  fi
+done
+
+echo
+echo "Fetched: $success_count   Failed: $fail_count"
+if [ "$fail_count" -gt 0 ]; then
+  echo "See $ERR_FILE for details on failures."
+fi
+
+# All done; remove EXIT trap so cleanup_on_exit isn't called again during normal exit
+trap - EXIT
+exit 0

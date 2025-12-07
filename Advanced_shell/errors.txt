@@ -1,0 +1,6 @@
+-----
+2025-12-07T09:32:55Z - Request to https://pokeapi.co/api/v2/pokmon/pikachu returned HTTP 400
+Response body (truncated):
+Bad Request
+-----
+2025-12-07T10:43:27Z - curl failed (exit) when requesting https://pokeapi.co/api/v2/pokemon/pikachu
